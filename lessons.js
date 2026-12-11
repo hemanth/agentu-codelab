@@ -3204,7 +3204,62 @@ print(Path("renders/lighthouse.png").exists())
   },
 
   // -----------------------------------------------------------------------
-  // Lesson 41: Capstone
+  // Lesson 41: FreeHand Minimal Harness
+  // -----------------------------------------------------------------------
+  {
+    id: "freehand_harness",
+    title: "FreeHand minimal harness",
+    description: `
+For frontier models, heavy preset harnesses (long workflow prompts, fixed 30s timeouts, blind threshold compaction) can turn from a **crutch into a cage** (Microsoft FreeHand, arXiv:2612.02442).
+
+\`agentu\` ships \`freehand()\` / \`FreehandAgent\` built on four minimal primitives:
+- **~175-word descriptive prompt** — zero workflow rules or behavioral lectures
+- **Single \`bash(command, timeout)\` tool** — the model sets its own per-command timeout and writes batch scripts
+- **Editable \`transcript.json\`** — the model prunes stale logs/outputs itself (invalid edits auto-revert)
+- **Live \`[meter]\` footer** — turn, context %, cumulative tokens, cost, and pruned-token savings on every turn
+
+Works across all four \`agentu\` drivers (\`ClaudeDriver\`, \`OpenAIDriver\`, \`GeminiDriver\`, \`OllamaDriver\`).
+`,
+    code: `from agentu import freehand, FreehandConfig, FREEHAND_SYSTEM_PROMPT
+
+# 1. Inspect the minimal purely descriptive prompt
+print(f"Prompt words: {len(FREEHAND_SYSTEM_PROMPT.split())}")
+
+# 2. Run a task with FreeHand mode
+res = freehand(
+    "Extract revenue_usd and margin_pct from server.log and prune stale output",
+    model="claude-sonnet-5-5",
+    cwd=".",
+)
+
+print(f"Completed: {res.completed}")
+print(f"Turns: {res.turns} | Tool calls: {res.tool_calls}")
+print(f"Peak ctx: {res.peak_context_tokens:,} tok -> Final ctx: {res.final_context_tokens:,} tok")
+print(f"Self-pruned: {res.tokens_pruned:,} tok ({res.context_edits} edit)")
+print(f"Cost: \${res.cost_usd:.4f}")
+print("\\nLast meter line:")
+print(res.messages[-2]["content"].splitlines()[-1])
+print("\\nOutput:", res.output)
+`,
+    exercise: `**Exercise:** Configure a \`FreehandAgent\` using \`FreehandConfig\` with \`max_timeout=600\`, \`context_limit_tokens=200_000\`, and \`pricing_per_million=(2.0, 10.0)\`, run a task, and print the savings ratio between \`peak_context_tokens\` and \`final_context_tokens\`.`,
+    hint: "Instantiate `FreehandConfig(max_timeout=600, context_limit_tokens=200_000, pricing_per_million=(2.0, 10.0))` and pass it to `FreehandAgent(cfg).run(...)`.",
+    solution: `from agentu import FreehandAgent, FreehandConfig
+
+cfg = FreehandConfig(
+    model="claude-sonnet-5-5",
+    max_timeout=600,
+    context_limit_tokens=200_000,
+    pricing_per_million=(2.0, 10.0),
+)
+res = FreehandAgent(cfg).run("Analyze build logs and summarize errors")
+saved_pct = (1 - res.final_context_tokens / res.peak_context_tokens) * 100
+print(f"Context reduced by {saved_pct:.1f}% ({res.peak_context_tokens} -> {res.final_context_tokens} tok)")
+print(f"Cost: \${res.cost_usd:.4f} across {res.tool_calls} bash calls")
+`,
+  },
+
+  // -----------------------------------------------------------------------
+  // Lesson 42: Capstone
   // -----------------------------------------------------------------------
   {
     id: "capstone",

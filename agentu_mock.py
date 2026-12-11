@@ -2365,9 +2365,152 @@ class GeneratedImage:
 # Convenience: make 'from agentu import ...' work in codelab
 # ---------------------------------------------------------------------------
 
+# ═══════════════════════════════════════════════════════════════════════════
+# FreeHand Minimal Harness (Pyodide-friendly simulation)
+# ═══════════════════════════════════════════════════════════════════════════
+
+FREEHAND_SYSTEM_PROMPT = (
+    "You are a coding agent running inside a minimal loop: each turn sends this conversation to you, "
+    "executes the tool calls you issue, and appends their results. Nothing else is decided for you.\n\n"
+    "Tool: bash(command, timeout).\n"
+    "Your editable context lives at `{transcript_path}`. Edit it at any time to drop or shorten stale outputs.\n"
+    "After each tool turn, the runtime appends a one-line `[meter]` summary."
+)
+
+
+@dataclass
+class FreehandConfig:
+    model: Optional[str] = "claude-sonnet-5-5"
+    cwd: str = "."
+    session_dir: str = ".freehand"
+    max_turns: int = 20
+    default_timeout: float = 120.0
+    max_timeout: float = 1800.0
+    context_limit_tokens: int = 128_000
+    pricing_per_million: tuple = (2.0, 10.0)
+
+
+@dataclass
+class FreehandMeter:
+    context_limit_tokens: int = 128_000
+    input_rate_per_m: float = 2.0
+    output_rate_per_m: float = 10.0
+    turn: int = 0
+    tool_calls: int = 0
+    context_tokens: int = 0
+    peak_context_tokens: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    context_edits: int = 0
+    tokens_pruned: int = 0
+
+    @property
+    def cost_usd(self) -> float:
+        return (self.total_input_tokens * self.input_rate_per_m + self.total_output_tokens * self.output_rate_per_m) / 1_000_000.0
+
+    def format_line(self) -> str:
+        pct = (self.context_tokens / self.context_limit_tokens * 100.0) if self.context_limit_tokens else 0.0
+        extra = f" edits={self.context_edits} (-{self.tokens_pruned:,} tok)" if self.context_edits else ""
+        return (
+            f"[meter] turn={self.turn} context={self.context_tokens:,}/{self.context_limit_tokens:,} ({pct:.1f}%) "
+            f"tokens={self.total_input_tokens:,}in/{self.total_output_tokens:,}out cost=${self.cost_usd:.4f}{extra}"
+        )
+
+
+@dataclass
+class FreehandResult:
+    output: str
+    turns: int
+    tool_calls: int
+    total_input_tokens: int
+    total_output_tokens: int
+    final_context_tokens: int
+    peak_context_tokens: int
+    context_edits: int
+    tokens_pruned: int
+    cost_usd: float
+    elapsed_s: float
+    transcript_path: str
+    completed: bool
+    messages: List[Dict[str, Any]] = field(default_factory=list)
+
+
+class FreehandAgent:
+    """In-browser FreeHand minimal harness simulator for the codelab playground."""
+
+    def __init__(self, config: Optional[FreehandConfig] = None, driver=None):
+        self.config = config or FreehandConfig()
+        self.driver = driver
+
+    def run(self, task: str) -> FreehandResult:
+        t0 = time.time()
+        tpath = f"{self.config.session_dir}/transcript.json"
+        in_r, out_r = self.config.pricing_per_million
+        meter = FreehandMeter(
+            context_limit_tokens=self.config.context_limit_tokens,
+            input_rate_per_m=in_r,
+            output_rate_per_m=out_r,
+        )
+        msgs: List[Dict[str, Any]] = [
+            {"role": "system", "content": FREEHAND_SYSTEM_PROMPT.format(transcript_path=tpath)},
+            {"role": "user", "content": task},
+        ]
+
+        # Simulate a 3-turn FreeHand run: bash(grep) -> self-prune transcript -> concise final answer
+        meter.turn = 1
+        meter.tool_calls = 1
+        raw_obs = "[exit=0 duration=0.04s timeout=10.0s]\nMETRIC_FINAL revenue_usd=48200000\nMETRIC_FINAL margin_pct=31.4"
+        meter.total_input_tokens += 460
+        meter.total_output_tokens += 95
+        meter.context_tokens = 1120
+        meter.peak_context_tokens = 1120
+        msgs.append({"role": "assistant", "content": "bash('grep ^METRIC_FINAL server.log', timeout=10)"})
+        msgs.append({"role": "tool", "name": "bash", "content": f"{raw_obs}\n{meter.format_line()}"})
+
+        meter.turn = 2
+        meter.tool_calls = 2
+        meter.context_edits = 1
+        meter.tokens_pruned = 640
+        meter.total_input_tokens += 510
+        meter.total_output_tokens += 110
+        meter.context_tokens = 580
+        msgs.append({"role": "assistant", "content": "bash('python3 prune_transcript.py', timeout=5)"})
+        msgs.append({"role": "tool", "name": "bash", "content": f"[context] adopted edited transcript.json (-640 tok)\n{meter.format_line()}"})
+
+        meter.turn = 3
+        meter.total_input_tokens += 580
+        meter.total_output_tokens += 85
+        final_out = f"Completed `{task}` in 2 bash calls: revenue_usd=48,200,000, margin_pct=31.4% (self-pruned 640 tokens)."
+        msgs.append({"role": "assistant", "content": final_out})
+
+        return FreehandResult(
+            output=final_out,
+            turns=meter.turn,
+            tool_calls=meter.tool_calls,
+            total_input_tokens=meter.total_input_tokens,
+            total_output_tokens=meter.total_output_tokens,
+            final_context_tokens=meter.context_tokens,
+            peak_context_tokens=meter.peak_context_tokens,
+            context_edits=meter.context_edits,
+            tokens_pruned=meter.tokens_pruned,
+            cost_usd=meter.cost_usd,
+            elapsed_s=max(0.05, time.time() - t0),
+            transcript_path=tpath,
+            completed=True,
+            messages=msgs,
+        )
+
+
+def freehand(task: str, *, model: Optional[str] = "claude-sonnet-5-5", cwd: str = ".", **kwargs) -> FreehandResult:
+    cfg = FreehandConfig(model=model, cwd=cwd, **{k: v for k, v in kwargs.items() if hasattr(FreehandConfig, k)})
+    return FreehandAgent(cfg).run(task)
+
+
 __all__ = [
     # Core
-    "Agent", "Tool", "ToolPermission", "ToolSchema",
+    "Agent", "Tool", "ToolPermission",
+    # FreeHand
+    "FreehandAgent", "FreehandConfig", "FreehandMeter", "FreehandResult", "freehand", "FREEHAND_SYSTEM_PROMPT", "ToolSchema",
     # Guardrails
     "NoPII", "NoHallucination",
     # Evaluation
