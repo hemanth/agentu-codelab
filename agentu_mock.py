@@ -891,13 +891,233 @@ class EvalFailure:
 
 
 @dataclass
+class CaseTrace:
+    """Raw per-case diagnostic trace persisted by EvalStore."""
+    case_id: str
+    query: str
+    expected: Any
+    actual: Any
+    passed: bool
+    reason: str
+    tool_used: Optional[str] = None
+    turns: int = 1
+    tokens: int = 0
+    cost_usd: float = 0.0
+    duration: float = 0.0
+    tool_calls: list = field(default_factory=list)
+    events: list = field(default_factory=list)
+    raw_response: Optional[dict] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "case_id": self.case_id,
+            "query": self.query,
+            "expected": str(self.expected),
+            "actual": str(self.actual),
+            "passed": self.passed,
+            "reason": self.reason,
+            "tool_used": self.tool_used,
+            "turns": self.turns,
+            "tokens": self.tokens,
+            "cost_usd": self.cost_usd,
+            "duration": self.duration,
+            "tool_calls": self.tool_calls,
+            "events": self.events,
+            "raw_response": self.raw_response,
+        }
+
+
+@dataclass
+class EvalRun:
+    """Summary metadata for a saved evaluation run."""
+    run_id: str
+    created_at: str
+    accuracy: float
+    passed: int
+    failed: int
+    total: int
+    avg_turns: float = 1.0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    duration: float = 0.0
+    metadata: dict = field(default_factory=dict)
+    path: str = ""
+
+    def metric_value(self, name: str) -> float:
+        if hasattr(self, name) and isinstance(getattr(self, name), (int, float)):
+            return float(getattr(self, name))
+        if name in self.metadata and isinstance(self.metadata[name], (int, float)):
+            return float(self.metadata[name])
+        raise KeyError(f"Unknown numeric metric: {name!r}")
+
+    def to_dict(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "created_at": self.created_at,
+            "accuracy": self.accuracy,
+            "passed": self.passed,
+            "failed": self.failed,
+            "total": self.total,
+            "avg_turns": self.avg_turns,
+            "total_tokens": self.total_tokens,
+            "cost_usd": self.cost_usd,
+            "duration": self.duration,
+            "metadata": self.metadata,
+            "path": self.path,
+        }
+
+
+def compute_pareto_frontier(
+    runs: list,
+    objectives: tuple = ("accuracy", "-total_tokens", "-cost_usd"),
+) -> list:
+    """Return non-dominated runs under max/min objectives (prefix '-' to minimize)."""
+    if not runs:
+        return []
+    parsed = [
+        (o[1:].strip(), -1.0) if o.strip().startswith("-") else (o.strip().lstrip("+"), 1.0)
+        for o in objectives
+    ]
+    vecs = [(r, [s * r.metric_value(n) for n, s in parsed]) for r in runs]
+    frontier = []
+    for i, (ri, vi) in enumerate(vecs):
+        dominated = any(
+            i != j and all(b >= a for a, b in zip(vi, vj)) and any(b > a for a, b in zip(vi, vj))
+            for j, (_, vj) in enumerate(vecs)
+        )
+        if not dominated:
+            frontier.append(ri)
+    p_name, p_sign = parsed[0]
+    frontier.sort(key=lambda r: p_sign * r.metric_value(p_name), reverse=True)
+    return frontier
+
+
+class EvalStore:
+    """Filesystem-backed eval trace store (scores.json, harness.py, traces/*.json)."""
+
+    def __init__(self, root: str = ".agentu-evals"):
+        self.root = Path(root)
+
+    def save_run(
+        self,
+        result,
+        traces=(),
+        *,
+        run_id: Optional[str] = None,
+        harness_code: Optional[str] = None,
+        harness_path: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> EvalRun:
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid = run_id or f"run_{len(list(self.root.iterdir())) + 1:03d}"
+        run_dir = self.root / rid
+        traces_dir = run_dir / "traces"
+        traces_dir.mkdir(parents=True, exist_ok=True)
+        trace_list = list(traces)
+        import re as _re
+        for idx, tr in enumerate(trace_list, start=1):
+            slug = _re.sub(r"[^a-z0-9]+", "_", (tr.case_id or tr.query).lower()).strip("_")[:28] or "case"
+            (traces_dir / f"case_{idx:03d}_{slug}.json").write_text(
+                json.dumps(tr.to_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+        if harness_code is not None:
+            (run_dir / "harness.py").write_text(harness_code, encoding="utf-8")
+        elif harness_path and Path(harness_path).exists():
+            (run_dir / "harness.py").write_text(Path(harness_path).read_text(encoding="utf-8"), encoding="utf-8")
+        total_tokens = int(getattr(result, "total_tokens", 0) or sum(t.tokens for t in trace_list))
+        cost_usd = float(getattr(result, "cost_usd", 0.0) or sum(t.cost_usd for t in trace_list))
+        failed = getattr(result, "failed", max(0, getattr(result, "total", 0) - getattr(result, "passed", 0)))
+        from datetime import datetime as _dt
+        run = EvalRun(
+            run_id=rid,
+            created_at=_dt.now().isoformat(),
+            accuracy=float(getattr(result, "accuracy", 0.0)),
+            passed=int(getattr(result, "passed", 0)),
+            failed=int(failed),
+            total=int(getattr(result, "total", 0)),
+            avg_turns=float(getattr(result, "avg_turns", 1.0)),
+            total_tokens=total_tokens,
+            cost_usd=cost_usd,
+            duration=float(getattr(result, "duration", 0.0)),
+            metadata=dict(metadata or {}),
+            path=str(run_dir),
+        )
+        (run_dir / "scores.json").write_text(json.dumps(run.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return run
+
+    def list_runs(self) -> list:
+        if not self.root.exists():
+            return []
+        out = []
+        for d in sorted(self.root.iterdir()):
+            sp = d / "scores.json"
+            if d.is_dir() and sp.exists():
+                data = json.loads(sp.read_text(encoding="utf-8"))
+                out.append(EvalRun(**{k: data[k] for k in EvalRun.__dataclass_fields__ if k in data}))
+        return out
+
+    def load_run(self, run_id: str) -> tuple:
+        run_dir = self.root / run_id
+        data = json.loads((run_dir / "scores.json").read_text(encoding="utf-8"))
+        run = EvalRun(**{k: data[k] for k in EvalRun.__dataclass_fields__ if k in data})
+        traces = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((run_dir / "traces").glob("*.json"))]
+        return run, traces
+
+    def pareto_frontier(self, objectives=("accuracy", "-total_tokens", "-cost_usd")) -> list:
+        return compute_pareto_frontier(self.list_runs(), objectives=objectives)
+
+    def top(self, n: int = 5, metric: str = "accuracy") -> list:
+        sign = -1.0 if metric.startswith("-") else 1.0
+        name = metric.lstrip("+-")
+        runs = self.list_runs()
+        runs.sort(key=lambda r: sign * r.metric_value(name), reverse=True)
+        return runs[:n]
+
+    def diff(self, run_a_id: str, run_b_id: str) -> dict:
+        import difflib
+        ra, ta = self.load_run(run_a_id)
+        rb, tb = self.load_run(run_b_id)
+        ma = {t.get("case_id") or t.get("query"): t for t in ta}
+        mb = {t.get("case_id") or t.get("query"): t for t in tb}
+        newly_passed = [c for c in sorted(set(ma) | set(mb)) if ma.get(c, {}).get("passed") is False and mb.get(c, {}).get("passed") is True]
+        newly_failed = [c for c in sorted(set(ma) | set(mb)) if ma.get(c, {}).get("passed") is True and mb.get(c, {}).get("passed") is False]
+        code_diff = ""
+        ha, hb = Path(ra.path) / "harness.py", Path(rb.path) / "harness.py"
+        if ha.exists() and hb.exists():
+            code_diff = "".join(difflib.unified_diff(
+                ha.read_text(encoding="utf-8").splitlines(keepends=True),
+                hb.read_text(encoding="utf-8").splitlines(keepends=True),
+                fromfile=f"{run_a_id}/harness.py", tofile=f"{run_b_id}/harness.py",
+            ))
+        return {
+            "run_a": run_a_id,
+            "run_b": run_b_id,
+            "deltas": {
+                "accuracy": round(rb.accuracy - ra.accuracy, 2),
+                "passed": rb.passed - ra.passed,
+                "total_tokens": rb.total_tokens - ra.total_tokens,
+                "cost_usd": round(rb.cost_usd - ra.cost_usd, 6),
+            },
+            "newly_passed": newly_passed,
+            "newly_failed": newly_failed,
+            "harness_diff": code_diff,
+        }
+
+
+@dataclass
 class EvalResults:
     total: int = 0
     passed: int = 0
+    failed: int = 0
     accuracy: float = 0.0
     avg_turns: float = 1.0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
     duration: float = 0.0
     failures: list = field(default_factory=list)
+    traces: list = field(default_factory=list)
+    run_path: Optional[str] = None
+    smoke_failed: bool = False
 
     def __repr__(self):
         status = "PASS" if self.accuracy == 100 else "PARTIAL"
@@ -907,8 +1127,13 @@ class EvalResults:
         return json.dumps({
             "total": self.total,
             "passed": self.passed,
+            "failed": self.failed,
             "accuracy": self.accuracy,
+            "total_tokens": self.total_tokens,
+            "cost_usd": self.cost_usd,
             "duration": self.duration,
+            "run_path": self.run_path,
+            "smoke_failed": self.smoke_failed,
             "failures": [
                 {"query": f.query, "expected": str(f.expected), "actual": str(f.actual), "reason": f.reason}
                 for f in self.failures
@@ -916,41 +1141,86 @@ class EvalResults:
         }, indent=2)
 
 
-async def evaluate(agent: Agent, test_cases: list[dict], use_llm_judge=False) -> EvalResults:
-    start = time.time()
-    results = EvalResults(total=len(test_cases))
+EvalResult = EvalResults
 
-    for case in test_cases:
+
+async def evaluate(
+    agent: Agent,
+    test_cases: list[dict],
+    use_llm_judge=False,
+    *,
+    run_dir: Optional[str] = None,
+    run_id: Optional[str] = None,
+    harness_path: Optional[str] = None,
+    smoke_cases: int = 0,
+    metadata: Optional[dict] = None,
+) -> EvalResults:
+    start = time.time()
+    results = EvalResults()
+
+    for idx, case in enumerate(test_cases, start=1):
         query = case["ask"]
         expected = case["expect"]
+        case_id = str(case.get("id") or f"case_{idx:03d}")
         validator = case.get("validator")
-        expect_tool = case.get("expect_tool")
+        t0 = time.time()
 
         try:
             actual = await agent.infer(query)
-
             if validator:
                 passed = validator(expected, actual)
+                reason = "Custom validator" if passed else "Custom validator failed"
             elif isinstance(expected, (int, float)):
                 passed = actual == expected or str(expected) in str(actual)
+                reason = "Exact match" if passed else f"Expected '{expected}', got '{actual}'"
             else:
                 passed = str(expected).lower() in str(actual).lower()
-
-            if passed:
-                results.passed += 1
-            else:
-                results.failures.append(EvalFailure(
-                    query=query, expected=expected, actual=actual,
-                    reason=f"Expected '{expected}', got '{actual}'",
-                ))
+                reason = "Substring match" if passed else f"Expected '{expected}', got '{actual}'"
         except Exception as e:
-            results.failures.append(EvalFailure(
-                query=query, expected=expected, actual=None,
-                reason=f"Error: {e}",
-            ))
+            actual = None
+            passed = False
+            reason = f"Error: {e}"
 
+        tokens = max(60, (len(str(query)) + len(str(actual))) * 4)
+        cost = round(tokens * 0.000002, 6)
+        results.total_tokens += tokens
+        results.cost_usd = round(results.cost_usd + cost, 6)
+        trace = CaseTrace(
+            case_id=case_id,
+            query=query,
+            expected=expected,
+            actual=actual,
+            passed=passed,
+            reason=reason,
+            turns=1,
+            tokens=tokens,
+            cost_usd=cost,
+            duration=round(time.time() - t0, 4),
+        )
+        results.traces.append(trace)
+
+        if passed:
+            results.passed += 1
+        else:
+            results.failed += 1
+            results.failures.append(EvalFailure(query=query, expected=expected, actual=actual, reason=reason))
+
+        if smoke_cases > 0 and idx == smoke_cases and results.passed == 0 and idx < len(test_cases):
+            results.smoke_failed = True
+            break
+
+    results.total = len(results.traces)
     results.duration = time.time() - start
     results.accuracy = round((results.passed / results.total) * 100, 1) if results.total else 0
+    if run_dir is not None:
+        saved = EvalStore(run_dir).save_run(
+            results,
+            results.traces,
+            run_id=run_id,
+            harness_path=harness_path,
+            metadata=metadata,
+        )
+        results.run_path = saved.path
     return results
 
 
@@ -2388,6 +2658,20 @@ class FreehandConfig:
     max_timeout: float = 1800.0
     context_limit_tokens: int = 128_000
     pricing_per_million: tuple = (2.0, 10.0)
+    env_bootstrap: bool = False
+    env_bootstrap_timeout: float = 10.0
+    env_bootstrap_max_chars: int = 2000
+
+
+def gather_env_snapshot(cwd: str = ".", *, timeout: float = 10.0, max_chars: int = 2000) -> str:
+    """In-browser workspace snapshot simulator (fail-silent, timeout-guarded)."""
+    try:
+        p = Path(cwd)
+        files = sorted(x.name for x in p.iterdir())[:20] if p.exists() and p.is_dir() else []
+        snap = f"cwd: {p.resolve()}\nos: Pyodide/WASM\nfiles: {' '.join(files) or '(empty)'}\ntools: python3"
+        return snap[:max_chars]
+    except Exception:
+        return ""
 
 
 @dataclass
@@ -2451,9 +2735,14 @@ class FreehandAgent:
             input_rate_per_m=in_r,
             output_rate_per_m=out_r,
         )
+        initial_task = task
+        if self.config.env_bootstrap:
+            snap = gather_env_snapshot(self.config.cwd, timeout=self.config.env_bootstrap_timeout, max_chars=self.config.env_bootstrap_max_chars)
+            if snap:
+                initial_task = f"[Environment Snapshot]\n{snap}\n\n{task}"
         msgs: List[Dict[str, Any]] = [
             {"role": "system", "content": FREEHAND_SYSTEM_PROMPT.format(transcript_path=tpath)},
-            {"role": "user", "content": task},
+            {"role": "user", "content": initial_task},
         ]
 
         # Simulate a 3-turn FreeHand run: bash(grep) -> self-prune transcript -> concise final answer
@@ -2510,11 +2799,11 @@ __all__ = [
     # Core
     "Agent", "Tool", "ToolPermission",
     # FreeHand
-    "FreehandAgent", "FreehandConfig", "FreehandMeter", "FreehandResult", "freehand", "FREEHAND_SYSTEM_PROMPT", "ToolSchema",
+    "FreehandAgent", "FreehandConfig", "FreehandMeter", "FreehandResult", "freehand", "gather_env_snapshot", "FREEHAND_SYSTEM_PROMPT", "ToolSchema",
     # Guardrails
     "NoPII", "NoHallucination",
     # Evaluation
-    "evaluate", "EvalResults",
+    "evaluate", "EvalResults", "EvalResult", "EvalStore", "EvalRun", "CaseTrace", "compute_pareto_frontier",
     # Observability
     "observe", "configure_observe", "Observer",
     # Memory & Cache

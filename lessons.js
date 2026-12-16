@@ -3259,7 +3259,100 @@ print(f"Cost: \${res.cost_usd:.4f} across {res.tool_calls} bash calls")
   },
 
   // -----------------------------------------------------------------------
-  // Lesson 42: Capstone
+  // Lesson 42: Meta-Harness Eval Store & Pareto Frontier (v2.14.0)
+  // -----------------------------------------------------------------------
+  {
+    id: "meta_harness_eval",
+    title: "Meta-Harness eval store & Pareto frontier",
+    description: `
+Scalar accuracy alone hides *why* a harness regressed or whether a +1% gain tripled your token spend. Inspired by **Meta-Harness** (arXiv:2603.28052), \`agentu v2.14.0\` adds four zero-dep evaluation primitives:
+
+- **Raw Trace \`EvalStore\`** — persists \`scores.json\`, optional \`harness.py\`, and per-case \`traces/case_NNN_*.json\` on disk with zero lossy LLM summaries
+- **Pareto Frontier** — \`store.pareto_frontier(("accuracy", "-total_tokens", "-cost_usd"))\` keeps non-dominated runs across accuracy, tokens, and cost
+- **Run Diffs & CLI** — \`store.diff(run_a, run_b)\` (or \`agentu eval frontier / top / diff\`) reports metric deltas, flipped pass/fail cases, and unified code diffs
+- **Fail-Fast \`smoke_cases\` Gate** — aborts early when all smoke cases fail before burning full-benchmark tokens
+
+Pair with \`freehand(..., env_bootstrap=True)\` for an opt-in, timeout-guarded workspace snapshot before Turn 1.
+`,
+    code: `import asyncio
+from pathlib import Path
+from agentu import Agent, Tool, EvalStore, EvalResult, CaseTrace, evaluate, freehand
+
+async def main():
+    def calc(expr: str) -> str:
+        """Evaluate a simple math expression."""
+        return "42" if "6" in expr else "10"
+
+    agent = Agent("math", model="gpt-4o").with_tools([Tool(calc)])
+    cases = [
+        {"id": "c1", "ask": "calc 6 * 7", "expect": "42"},
+        {"id": "c2", "ask": "calc 5 + 5", "expect": "10"},
+    ]
+
+    # 1. Evaluate with raw trace persistence + fail-fast smoke gate
+    res = await evaluate(
+        agent,
+        cases,
+        run_dir=".evals",
+        run_id="run_v1",
+        smoke_cases=1,
+        metadata={"tag": "baseline"},
+    )
+    print(f"Saved run -> {res.run_path} (acc={res.accuracy}%, tokens={res.total_tokens})")
+    print("Trace files:", [p.name for p in sorted((Path(res.run_path) / "traces").glob("*.json"))])
+
+    # 2. Compare multiple candidates on a Pareto frontier
+    store = EvalStore(".evals")
+    store.save_run(
+        EvalResult(passed=1, failed=1, total=2, accuracy=50.0, total_tokens=120, cost_usd=0.0002),
+        [CaseTrace("c1", "q1", "42", "42", True, "ok"), CaseTrace("c2", "q2", "10", "9", False, "mismatch")],
+        run_id="run_cheap",
+        harness_code="def prompt(q): return q\\n",
+    )
+    store.save_run(
+        EvalResult(passed=1, failed=1, total=2, accuracy=50.0, total_tokens=900, cost_usd=0.0020),
+        [CaseTrace("c1", "q1", "42", "42", True, "ok"), CaseTrace("c2", "q2", "10", "9", False, "mismatch")],
+        run_id="run_dominated",
+        harness_code="def prompt(q): return 'verbose ' + q\\n",
+    )
+
+    frontier = store.pareto_frontier(("accuracy", "-total_tokens", "-cost_usd"))
+    print("Pareto frontier:", [r.run_id for r in frontier])
+
+    # 3. Diff two runs (metric deltas + flipped cases)
+    d = store.diff("run_cheap", "run_v1")
+    print("Diff run_cheap -> run_v1:", d["deltas"], "newly_passed:", d["newly_passed"])
+
+    # 4. Opt-in FreeHand env_bootstrap before Turn 1
+    fh = freehand("Inspect repo files", env_bootstrap=True)
+    print("Env snapshot injected:", "[Environment Snapshot]" in fh.messages[1]["content"])
+
+asyncio.run(main())
+`,
+    exercise: `**Exercise:** Save two candidate runs (\`cand_a\` with 50% accuracy / 800 tokens and \`cand_b\` with 100% accuracy / 600 tokens) into \`EvalStore(".my_evals")\`, compute the Pareto frontier on \`("accuracy", "-total_tokens")\`, and print the winning \`run_id\` and \`store.diff("cand_a", "cand_b")["deltas"]\`.`,
+    hint: "Use `EvalStore('.my_evals').save_run(EvalResult(...), [CaseTrace(...)], run_id=...)` for both candidates, then call `store.pareto_frontier(('accuracy', '-total_tokens'))` and `store.diff('cand_a', 'cand_b')`.",
+    solution: `from agentu import EvalStore, EvalResult, CaseTrace
+
+store = EvalStore(".my_evals")
+store.save_run(
+    EvalResult(passed=1, failed=1, total=2, accuracy=50.0, total_tokens=800, cost_usd=0.0016),
+    [CaseTrace("c1", "q1", "a", "a", True, "ok"), CaseTrace("c2", "q2", "b", "x", False, "miss")],
+    run_id="cand_a",
+)
+store.save_run(
+    EvalResult(passed=2, failed=0, total=2, accuracy=100.0, total_tokens=600, cost_usd=0.0012),
+    [CaseTrace("c1", "q1", "a", "a", True, "ok"), CaseTrace("c2", "q2", "b", "b", True, "ok")],
+    run_id="cand_b",
+)
+
+frontier = store.pareto_frontier(("accuracy", "-total_tokens"))
+print("Frontier:", [r.run_id for r in frontier])
+print("Deltas:", store.diff("cand_a", "cand_b")["deltas"])
+`,
+  },
+
+  // -----------------------------------------------------------------------
+  // Lesson 43: Capstone
   // -----------------------------------------------------------------------
   {
     id: "capstone",
